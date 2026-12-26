@@ -1,7 +1,8 @@
-"""Проверка сценариев, где adaptive может обгонять baseline по Recall@K."""
+"""Проверка сценариев, где adaptive может обгонять baseline по Recall@K.
 
-import sys
-sys.path.insert(0, "/home/antero/study/ann-search-test")
+Запуск из корня проекта:
+    python scenarios.py
+"""
 
 import faiss
 import numpy as np
