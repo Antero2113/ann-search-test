@@ -1,7 +1,4 @@
-"""Бенчмарк базовой схемы распределённого ANN-поиска.
-
-Каждый узел возвращает фиксированное число кандидатов C, координатор
-объединяет их и выбирает глобальный Top-K.
+"""Бенчмарк распределённого ANN-поиска: базовая и адаптивная схемы.
 
 Запуск:
     python main.py
@@ -16,7 +13,7 @@ import time
 import faiss
 import numpy as np
 
-from ann import Coordinator, Node
+from ann import AdaptiveCoordinator, Coordinator, Node
 from dataset import exact_topk, make_dataset
 
 
@@ -26,17 +23,52 @@ def recall_at_k(found, truth, k):
     return float(np.mean(hits))
 
 
+def measure(search, queries, truth, k, warmup):
+    """search(query) -> (ids, candidates_sent, rounds); вернуть словарь метрик."""
+    for i in range(min(warmup, len(queries))):
+        search(queries[i])
+
+    found = np.empty((len(queries), k), dtype=np.int64)
+    latencies = np.empty(len(queries))
+    candidates = 0
+    rounds = 0
+    for i, query in enumerate(queries):
+        start = time.perf_counter()
+        ids, sent, r = search(query)
+        latencies[i] = (time.perf_counter() - start) * 1000
+        found[i] = ids
+        candidates += sent
+        rounds += r
+
+    return {
+        "recall@K": round(recall_at_k(found, truth, k), 4),
+        "candidates_total": candidates,
+        "candidates_per_query": round(candidates / len(queries), 1),
+        "p50_ms": round(float(np.percentile(latencies, 50)), 3),
+        "p95_ms": round(float(np.percentile(latencies, 95)), 3),
+        "rounds_per_query": round(rounds / len(queries), 2),
+    }
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Бенчмарк базовой схемы распределённого ANN-поиска")
+    parser = argparse.ArgumentParser(description="Бенчмарк распределённого ANN-поиска")
     parser.add_argument("--n-base", type=int, default=20000, help="размер базы")
     parser.add_argument("--n-queries", type=int, default=200, help="число запросов")
     parser.add_argument("--dim", type=int, default=128, help="размерность вектора")
     parser.add_argument("--k", type=int, default=10, help="K в Recall@K")
     parser.add_argument("--nodes", type=int, default=4, help="число виртуальных узлов")
     parser.add_argument("--ef", type=int, default=64, help="efSearch локального HNSW (фиксирован)")
-    parser.add_argument("--budgets", type=str, default="5,10,20,50,100", help="значения C через запятую")
     parser.add_argument("--warmup", type=int, default=10, help="запросов на прогрев")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--mode", choices=["both", "baseline", "adaptive"], default="both")
+    parser.add_argument("--budgets", type=str, default="5,10,20,50,100",
+                        help="значения C для baseline через запятую")
+    parser.add_argument("--c0", type=int, default=2, help="стартовый бюджет узла (adaptive)")
+    parser.add_argument("--step", type=int, default=2, help="шаг роста бюджета узла (adaptive)")
+    parser.add_argument("--max-budget", type=int, default=100,
+                        help="максимальный бюджет узла (adaptive)")
+    parser.add_argument("--max-rounds", type=int, default=32,
+                        help="максимум раундов доопроса (adaptive)")
     parser.add_argument("--output", type=str, default="results.csv")
     args = parser.parse_args()
 
@@ -52,53 +84,41 @@ def main():
         for shard, offset in zip(shards, offsets)
     ]
     coordinator = Coordinator(nodes)
+    adaptive = AdaptiveCoordinator(nodes)
 
     bytes_per_candidate = args.dim * 4 + 8  # float32-вектор + int64 id
-    budgets = [int(x) for x in args.budgets.split(",")]
 
     print(f"База: {args.n_base} x {args.dim}, запросов: {args.n_queries}, K={args.k}, "
           f"узлов: {args.nodes}, ef={args.ef}")
 
     rows = []
-    for c in budgets:
-        if c * args.nodes < args.k:
-            raise SystemExit(f"Слишком малый C={c}: всего кандидатов {c * args.nodes} < K={args.k}")
+    if args.mode in ("both", "baseline"):
+        for c in [int(x) for x in args.budgets.split(",")]:
+            if c * args.nodes < args.k:
+                raise SystemExit(f"Слишком малый C={c}: всего кандидатов {c * args.nodes} < K={args.k}")
+            metrics = measure(lambda q, c=c: coordinator.search(q, args.k, c),
+                              queries, truth, args.k, args.warmup)
+            rows.append({"mode": "baseline", "config": f"C={c}", **metrics,
+                         "bytes_total": metrics["candidates_total"] * bytes_per_candidate})
 
-        for i in range(min(args.warmup, len(queries))):
-            coordinator.search(queries[i], args.k, c)
+    if args.mode in ("both", "adaptive"):
+        config = f"c0={args.c0},step={args.step},max={args.max_budget}"
+        metrics = measure(
+            lambda q: adaptive.search(q, args.k, args.c0, args.step,
+                                      args.max_budget, args.max_rounds),
+            queries, truth, args.k, args.warmup)
+        rows.append({"mode": "adaptive", "config": config, **metrics,
+                     "bytes_total": metrics["candidates_total"] * bytes_per_candidate})
 
-        found = np.empty((len(queries), args.k), dtype=np.int64)
-        latencies = np.empty(len(queries))
-        candidates = 0
-        rounds = 0
-        for i, query in enumerate(queries):
-            start = time.perf_counter()
-            ids, _, sent, r = coordinator.search(query, args.k, c)
-            latencies[i] = (time.perf_counter() - start) * 1000
-            found[i] = ids
-            candidates += sent
-            rounds += r
-
-        row = {
-            "mode": "baseline",
-            "C": c,
-            "recall@K": round(recall_at_k(found, truth, args.k), 4),
-            "candidates_total": candidates,
-            "candidates_per_query": round(candidates / len(queries), 1),
-            "p50_ms": round(float(np.percentile(latencies, 50)), 3),
-            "p95_ms": round(float(np.percentile(latencies, 95)), 3),
-            "rounds_per_query": round(rounds / len(queries), 2),
-            "bytes_total": candidates * bytes_per_candidate,
-        }
-        rows.append(row)
-
-    header = "  ".join(f"{key:>18}" for key in rows[0])
-    print(header)
+    columns = ["mode", "config", "recall@K", "candidates_total", "candidates_per_query",
+               "p50_ms", "p95_ms", "rounds_per_query", "bytes_total"]
+    widths = {"mode": 10, "config": 26, **{c: 18 for c in columns[2:]}}
+    print("  ".join(f"{c:>{widths[c]}}" for c in columns))
     for row in rows:
-        print("  ".join(f"{str(row[key]):>18}" for key in row))
+        print("  ".join(f"{str(row[c]):>{widths[c]}}" for c in columns))
 
     with open(args.output, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
     print(f"\nСохранено: {args.output}")
