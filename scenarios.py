@@ -1,4 +1,5 @@
-"""Проверка сценариев, где adaptive может обгонять baseline по Recall@K.
+"""Проверка сценариев, где adaptive может обгонять baseline по Recall@K,
+и графового адаптивного варианта с тремя улучшениями.
 
 Запуск из корня проекта:
     python scenarios.py
@@ -9,6 +10,7 @@ import numpy as np
 
 from ann import AdaptiveCoordinator, Coordinator, Node
 from dataset import exact_topk
+from graph import GraphAdaptiveCoordinator, GraphBaselineCoordinator, GraphNode
 
 faiss.omp_set_num_threads(1)
 
@@ -82,3 +84,54 @@ for c in (2, 3, 4, 5):
     print(f"  baseline C={c:<3} recall={r:.4f} cand/query={cand:.1f}")
 r, cand = recall(adapt, queries, truth, k, c0=2, step=2, max_budget=100, max_rounds=32)
 print(f"  adaptive      recall={r:.4f} cand/query={cand:.1f}")
+
+
+# Сценарий 4: графовый индекс, "горячий" узел, абляции улучшений
+def graph_metrics(coordinator, queries, truth, k, nodes, **kwargs):
+    work = sum(n.work for n in nodes)
+    hits = 0.0
+    cand = 0
+    rounds = 0
+    for i, q in enumerate(queries):
+        ids, sent, r = coordinator.search(q, k, **kwargs)
+        hits += len(set(ids) & set(truth[i])) / k
+        cand += sent
+        rounds += r
+    return {
+        "recall": hits / len(queries),
+        "cand": cand / len(queries),
+        "rounds": rounds / len(queries),
+        "work": sum(n.work for n in nodes) - work,
+    }
+
+
+rng = np.random.default_rng(7)
+k = 10
+centers = rng.normal(size=(4, dim)).astype(np.float32) * 3
+shards = [(centers[c] + 0.3 * rng.normal(size=(5000, dim))).astype(np.float32) for c in range(4)]
+base = np.vstack(shards)
+queries = (centers[0] + 0.3 * rng.normal(size=(200, dim))).astype(np.float32)
+truth = exact_topk(base, queries, k)
+graph_nodes = []
+offset = 0
+for shard in shards:
+    graph_nodes.append(GraphNode(shard, np.arange(offset, offset + len(shard))))
+    offset += len(shard)
+graph_base = GraphBaselineCoordinator(graph_nodes)
+graph_adapt = GraphAdaptiveCoordinator(graph_nodes)
+print("== Сценарий 4: графовый индекс, все true top-K в одном узле, K=10, ef=64 ==")
+m = graph_metrics(graph_base, queries, truth, k, graph_nodes, c=10, ef=64)
+print(f"  graph-baseline C=10        recall={m['recall']:.4f} cand/query={m['cand']:.1f} "
+      f"rounds={m['rounds']:.2f} work={m['work']}")
+variants = [
+    ("full", {}),
+    ("-step", dict(adaptive_step=False)),
+    ("-ef", dict(adaptive_ef=False)),
+    ("-incr", dict(incremental=False)),
+]
+for name, opts in variants:
+    m = graph_metrics(graph_adapt, queries, truth, k, graph_nodes,
+                      c0=4, step_max=8, max_budget=100, ef0=64, ef_max=256,
+                      max_rounds=16, **opts)
+    print(f"  graph-adaptive {name:<6}      recall={m['recall']:.4f} cand/query={m['cand']:.1f} "
+          f"rounds={m['rounds']:.2f} work={m['work']}")
